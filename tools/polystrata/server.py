@@ -13,7 +13,9 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+# Embedded Windows Python does not add the script directory to sys.path.
+_here = Path(__file__).resolve().parent
+sys.path[:0] = [str(_here), str(_here.parents[1] / 'scripts')]
 from launcher.keep_bands import resolve_keep_bands, worker_supports_unified_keep
 from launcher.recall import LAYERWISE_RESOURCES, recall_args, require_recall_features, validate_recall
 from launcher.worker import probe_worker

@@ -80,6 +80,25 @@ try {
     }
 } finally { $env:PATH = $oldPath }
 
+# Exercise the bundled Python launcher and vision auto-selection, not just --help.
+$launchFixture = Join-Path $lab "launch-check-$Version"
+New-Item -ItemType Directory -Path $launchFixture | Out-Null
+$fixtureModel = Join-Path $launchFixture 'test.gguf'
+$fixtureMmproj = Join-Path $launchFixture 'test-mmproj.gguf'
+[IO.File]::WriteAllBytes($fixtureModel, [byte[]]@())
+[IO.File]::WriteAllBytes($fixtureMmproj, [byte[]]@())
+$launcher = Join-Path $stage 'scripts/windows/start-backend.ps1'
+foreach ($residency in @('cpu','resident')) {
+    $plan = & $launcher -Backend polystrata -Model $fixtureModel -Mmproj $fixtureMmproj `
+        -Gpu 0 -Budget 98304 -KvType q8_0 -Vision -VisionResidency $residency -DryRun | ConvertFrom-Json
+    $flag = [array]::IndexOf($plan.argv, '--vision-worker')
+    $expected = if ($residency -eq 'cpu') { 'strata-vision.exe' } else { 'strata-vision-hip.exe' }
+    $expectedPath = Join-Path (Split-Path -Parent $exe) $expected
+    if ($flag -lt 0 -or $plan.argv[$flag + 1] -ne $expectedPath) {
+        throw "Packaged launch plan for $residency did not choose $expected"
+    }
+}
+
 # Keep the whole staged package under one top-level directory in the ZIP.
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 & python -X utf8 -m zipfile -c $zipFile $stage
