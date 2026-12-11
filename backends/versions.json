@@ -264,7 +264,7 @@
     "base_commit": "7cef9524a6e938cc12a62da17e0380333938b05d",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3) with KVMem native memory integration for Qwen35MoE, Qwen4-35B-A3B (qwen4exp), Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, QSA indexer pool & PLE state checkpointing, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill, Terminal frontend with multimodal GeneratedHistory and live prefill progress, monitor and chat contracts, and multi-session batching); KVMem owns the KV budget (no upstream KV growth or VRAM pool under KVMem).; KVMem's KV payload and buffers are reserved before the expert arena is sized; --kvmem-plan-budget quotes the largest KVMem budget for the loaded card; attention takes the q8 path from the plane, not from the option; each request states its KVMem admission at the boundary; KVMem refuses its incompatible modes where its caches are built",
-    "patched_tree": "a084132dc4bfffa6e4a336313b12da9c2574df99",
+    "patched_tree": "89fedcd10360b2f0ceabdbdd9f2cacd128e87029",
     "patches": [
       {
         "id": "kvmem",
@@ -533,6 +533,26 @@
         ],
         "after_tree": "a084132dc4bfffa6e4a336313b12da9c2574df99",
         "source": "Opt-in HIP Qwen4 KVMem Q8_0 K / Q4_0 V, a distinct archive layout and packed QSA readers."
+      },
+      {
+        "id": "kvmem-request-perf-log",
+        "path": "backends/patches/polystrata-poly11-kvmem-request-perf-log.patch",
+        "sha256": "9b01d12216aededeffcd0d51b94b5c6aff1e5c5ed4a1c8624f12b3132993ab5e",
+        "requires": [
+          "qwen4-v4-experimental"
+        ],
+        "after_tree": "2bd9ea0f507b1a1c269e9061cb7117768f7f876b",
+        "source": "Append reasoning tokens, native prefill/decode time and MTP acceptance to each PolyStrata completion log."
+      },
+      {
+        "id": "kvmem-decode-phase-metrics",
+        "path": "backends/patches/polystrata-poly11-kvmem-decode-phase-metrics.patch",
+        "sha256": "1498377d3a5af7bd35af39acccebf460b73e1a90c682a1b9088a8e398f17174d",
+        "requires": [
+          "kvmem-request-perf-log"
+        ],
+        "after_tree": "89fedcd10360b2f0ceabdbdd9f2cacd128e87029",
+        "source": "Opt-in host wall time for native KVMem decode phases; no GPU synchronization or protocol changes."
       }
     ]
   }

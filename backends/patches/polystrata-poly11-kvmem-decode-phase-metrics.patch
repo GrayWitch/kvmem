@@ -1,0 +1,112 @@
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index b4335378bbb79befe3693f710fb82c27cad50f24..0f10723b8408d3ebe6b8d3f32735f87bb8bb1de2 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1121,7 +1121,13 @@ struct Session {
+         const uint64_t decode_transfers = managed ? engine.memory().transfers() : 0;
+         const uint64_t decode_restored = managed ? engine.memory().restored_bytes() : 0;
+         const auto decode_io = managed ? engine.memory().io_stats() : kvmem::SpillIoStats{};
++        const bool decode_metrics = managed && std::getenv("KVMEM_POLY_DECODE_METRICS");
++#else
++        constexpr bool decode_metrics = false;
+ #endif
++        // Host wall time around the calls, including existing waits. Do not add GPU synchronizations.
++        [[maybe_unused]] double draft_ms = 0.0, verify_ms = 0.0, single_ms = 0.0, keep_ms = 0.0, sample_ms = 0.0;
++        [[maybe_unused]] long long verify_rounds = 0, single_rounds = 0, fused_rounds = 0;
+         std::vector<int32_t> history = managed ? ids : kept.seq();
+         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
+         if (look) {
+@@ -1131,7 +1137,10 @@ struct Session {
+         const auto pick = [&](const float* logits) {
+             picked_from = logits;
+             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
+-            return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng);
++            const auto sample_start = decode_metrics ? Clock::now() : Clock::time_point{};
++            const int32_t picked = sampler.pick(logits, engine.n_vocab(), s, history, rng);
++            if (decode_metrics) sample_ms += ms_since(sample_start);
++            return picked;
+         };
+         strata::poly::SoloHold hold = strata::poly::SoloHold::make(hold_budget, hold_end, max_new, hold_total_max);
+         // Shows a token.  False when the answer ends with it.
+@@ -1208,6 +1217,7 @@ struct Session {
+                                 dp[i] = engine.block_prob(i);
+                             }
+                         }
++                        if (decode_metrics) draft_ms += ask_ms;
+                         n_d = guesses.choose_block(dp, avail, ask_ms);
+                         dcut_sent = n_d;
+                     } else if (have_prefetched && guesses.has_ask_ms()) {
+@@ -1222,7 +1232,9 @@ struct Session {
+                             float p = 0.f;
+                             const Clock::time_point asked_at = Clock::now();
+                             d[n_d] = engine.draft(from, n_d, &p);
+-                            if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
++                            const double cost = ms_since(asked_at);
++                            if (decode_metrics) draft_ms += cost;
++                            if (!guesses.takes(n_d, p, cost)) break;
+                         }
+                     }
+                     use = policy.choose(1 + n_d, k, match);
+@@ -1231,7 +1243,12 @@ struct Session {
+                 if (use.t == 1) {
+                     engine.clear_fused_draft();
+                     if (card_picks) engine.eval_picks();
++                    const auto eval_start = decode_metrics ? Clock::now() : Clock::time_point{};
+                     engine.eval(&t, 1, true);
++                    if (decode_metrics) {
++                        single_ms += ms_since(eval_start);
++                        ++single_rounds;
++                    }
+                     if (!managed) kept.read(&t, 1);
+ #ifdef STRATA_KVMEM
+                     if (history_reuse) managed_history.append(&t, 1);
+@@ -1249,7 +1266,12 @@ struct Session {
+                         hold.allow_fuse_draft(r.produced, use.t))
+                         engine.fuse_draft_next();
+                 }
++                const auto verify_start = decode_metrics ? Clock::now() : Clock::time_point{};
+                 engine.window(w, use.t);
++                if (decode_metrics) {
++                    verify_ms += ms_since(verify_start);
++                    ++verify_rounds;
++                }
+                 // logits_of(i) is what follows w[i].  A guess that is what was picked has been through the model
+                 // already; the token an answer ends with is shown and never fed, as without guesses.
+                 int right = 0;
+@@ -1257,7 +1279,12 @@ struct Session {
+                 t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
+                 while (right < use.t - 1 && t == w[right + 1] && (more = show(t)))
+                     t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
++                const auto keep_start = decode_metrics ? Clock::now() : Clock::time_point{};
+                 engine.keep(right + 1);
++                if (decode_metrics) {
++                    keep_ms += ms_since(keep_start);
++                    if (engine.fused_draft_ready()) ++fused_rounds;
++                }
+                 if (!managed) kept.read(w, right + 1);
+ #ifdef STRATA_KVMEM
+                 if (history_reuse) managed_history.append(w, size_t(right + 1));
+@@ -1278,14 +1305,20 @@ struct Session {
+         r.decode_ms = ms_since(t0);
+ #ifdef STRATA_KVMEM
+         if(history_reuse)managed_sessions.complete(engine.memory(),managed_history);
+-        if (managed && std::getenv("KVMEM_POLY_DECODE_METRICS"))
++        if (decode_metrics) {
+             std::fprintf(stderr, "KVMEM_DECODE produced=%lld exchanges=%llu restored_bytes=%llu ms=%.3f\n",
+                 (long long)r.produced, (unsigned long long)(engine.memory().transfers() - decode_transfers),
+                 (unsigned long long)(engine.memory().restored_bytes() - decode_restored), r.decode_ms);
+-        if (managed && engine.memory_options().mtp && std::getenv("KVMEM_POLY_DECODE_METRICS"))
++            const double other_ms = std::max(0.0, r.decode_ms - draft_ms - verify_ms - single_ms - keep_ms - sample_ms);
++            std::fprintf(stderr, "KVMEM_DECODE_PHASES produced=%lld single_rounds=%lld verify_rounds=%lld fused_rounds=%lld "
++                "draft_ms=%.3f verify_ms=%.3f single_ms=%.3f keep_ms=%.3f sample_ms=%.3f other_ms=%.3f\n",
++                (long long)r.produced, single_rounds, verify_rounds, fused_rounds,
++                draft_ms, verify_ms, single_ms, keep_ms, sample_ms, other_ms);
++        }
++        if (decode_metrics && engine.memory_options().mtp)
+             std::fprintf(stderr, "KVMEM_MTP offered=%lld accepted=%lld frontier=%llu\n",
+                 (long long)r.guessed, (long long)r.guessed_right, (unsigned long long)engine.memory().stamp().frontier);
+-        if (managed && engine.memory_options().disk_mib && std::getenv("KVMEM_POLY_DECODE_METRICS")) {
++        if (decode_metrics && engine.memory_options().disk_mib) {
+             const auto io=engine.memory().io_stats();
+             std::fprintf(stderr,"KVMEM_DECODE_IO read_bytes=%llu written_bytes=%llu\n",
+                 (unsigned long long)(io.read_bytes-decode_io.read_bytes),(unsigned long long)(io.written_bytes-decode_io.written_bytes));

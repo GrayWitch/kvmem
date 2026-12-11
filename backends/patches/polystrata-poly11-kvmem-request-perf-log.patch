@@ -1,0 +1,20 @@
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -8468,8 +8468,15 @@
+                             if hit_msg and pcie_share:
+                                 hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
+                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
++                            perf = f", reasoning_tokens={thinking_n}"
++                            for key in ("prompt_ms", "decode_ms"):
++                                if last.get(key) is not None:
++                                    perf += f", {key}={last[key]:.1f}"
++                            offered, accepted = last.get("drafts_offered"), last.get("drafts_accepted")
++                            if offered and accepted is not None:
++                                perf += f", mtp_accepted={accepted}/{offered} ({100 * accepted / offered:.1f}%)"
+                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
+-                                  f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
++                                  f"({finish}, cancel={cancel.is_set()}){hit_msg}{perf}", flush=True)
+                             if finish == "length" and parser.state in ("reasoning", "rcall") and by_context:
+                                 print(f"[strata] the reply reached the end of the context while still thinking, so it "
+                                       f"has no answer: only {max_new} tokens were left of the {ctx}. A larger "
