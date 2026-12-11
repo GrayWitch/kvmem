@@ -92,9 +92,22 @@ jobs:
         env:
           PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          ./scripts/windows/package-polystrata-gfx1100-lab.ps1 `
-            -RocmRoot $env:ROCM_ROOT -RocmVersion $env:ROCM_VERSION `
-            -ChatUiDir build/console-ui -Version $env:PACKAGE_VERSION
+          $recent = [Collections.Generic.Queue[string]]::new()
+          try {
+            ./scripts/windows/package-polystrata-gfx1100-lab.ps1 `
+              -RocmRoot $env:ROCM_ROOT -RocmVersion $env:ROCM_VERSION `
+              -ChatUiDir build/console-ui -Version $env:PACKAGE_VERSION *>&1 | ForEach-Object {
+                $line = "$_"
+                $recent.Enqueue($line)
+                if ($recent.Count -gt 35) { $null = $recent.Dequeue() }
+                Write-Output $line
+            }
+          } catch {
+            $details = ($recent.ToArray() + $_.Exception.Message) -join "`n"
+            $escaped = $details.Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+            Write-Output "::error title=Windows packaging failed::$escaped"
+            throw
+          }
       - uses: actions/upload-artifact@v5
         with:
           name: kvmem-windows-gfx1100-${{ needs.prepare.outputs.version }}
