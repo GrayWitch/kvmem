@@ -1,4 +1,4 @@
-# Build a standalone, text-only Windows x64 package. No GPU, model, or local service required.
+# Build a standalone Windows x64 package with CPU and HIP vision. No GPU, model, or local service required.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RocmRoot,
@@ -28,7 +28,7 @@ if (!(Get-Command cl.exe -ErrorAction SilentlyContinue) -or !$env:VSCMD_ARG_TGT_
     Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
     Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
 }
-& (Join-Path $PSScriptRoot 'build-polystrata-gfx1100-lab.ps1') -RocmRoot $rocm -Jobs 2 -WorkerOnly
+& (Join-Path $PSScriptRoot 'build-polystrata-gfx1100-lab.ps1') -RocmRoot $rocm -Jobs 2 -WorkerOnly -WithVision
 
 # Build a relocatable Python runtime; copying a venv would retain runner paths.
 $runtime = Join-Path $lab 'portable-python'
@@ -47,6 +47,8 @@ if ($LASTEXITCODE) { throw 'Portable Python dependencies failed to install' }
 
 $validation = Join-Path $lab 'cloud-validation.json'
 $worker = Join-Path $build 'strata-poly.exe'
+$visionWorker = Join-Path $lab 'vision-cpu-windows/bin/strata-vision.exe'
+$visionHipWorker = Join-Path $lab 'vision-hip-windows/bin/strata-vision-hip.exe'
 @{
     scope = 'cloud build and no-model package validation only'
     target = 'windows-x64-hip-gfx1100'
@@ -57,7 +59,7 @@ $worker = Join-Path $build 'strata-poly.exe'
     worker_sha256 = (Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash.ToLowerInvariant()
 } | ConvertTo-Json | Set-Content -LiteralPath $validation -Encoding utf8
 
-& (Join-Path $PSScriptRoot 'package-polystrata.ps1') -Worker $worker -PolystrataSource $src `
+& (Join-Path $PSScriptRoot 'package-polystrata.ps1') -Worker $worker -VisionWorker $visionWorker -VisionHipWorker $visionHipWorker -PolystrataSource $src `
     -Backend hip -HipArchs gfx1100 -RocmRoot $rocm -RocmVersion $RocmVersion -Target 'amd-rx7000-gfx1100-experimental' `
     -OutputDir $stage -ChatUiDir $chat -PythonRuntime $runtime -ValidationReport $validation -Version $Version
 
@@ -92,7 +94,8 @@ with ZipFile(sys.argv[1]) as archive:
         raise SystemExit(f"ZIP CRC mismatch: {bad}")
     files = {name.partition("/")[2] for name in archive.namelist()}
     required = {"START-HERE-CN.bat", "BUILD-INFO.json", "SHA256SUMS", "ui/dist/index.html",
-                "runtime/python/python.exe", "workers/polystrata/strata-poly.exe"}
+                "runtime/python/python.exe", "workers/polystrata/strata-poly.exe",
+                "workers/polystrata/strata-vision.exe", "workers/polystrata/strata-vision-hip.exe"}
     if required - files:
         raise SystemExit(f"ZIP is missing: {', '.join(sorted(required - files))}")
 '@

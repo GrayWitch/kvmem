@@ -39,6 +39,6 @@ Set-Location <KVMem 源码目录>
 
 将修改提交到基于同一份 KVMem 源码的 fork，保留其原来的 Git 子模块记录；不要把当前 ZIP 解压目录下的 `build/`、模型、运行中的配置或日志上传。推送到 `codex/polystrata-gfx1100-v4` 会自动试跑，仅生成产物。此 workflow 必须已出现在 fork 的默认分支，GitHub 才会显示手动运行与填写 `release_tag` 的入口。
 
-1. 打开 fork 的 **Actions → Package experimental Windows HIP (gfx1100) → Run workflow**。第一次把 `release_tag` 留空。GitHub 会在 Linux 上生成控制台页面，在 Windows 上编译 `gfx1100` 后端、封装 ROCm DLL、可搬迁 Python 和控制台、验证启动入口，然后上传带 SHA-256 校验文件的 ZIP。包针对单卡文本推理，不带模型或视觉 worker。
+1. 打开 fork 的 **Actions → Package experimental Windows HIP (gfx1100) → Run workflow**。第一次把 `release_tag` 留空。GitHub 会在 Linux 上生成控制台页面，在 Windows 上编译 `gfx1100` 后端、封装 ROCm DLL、可搬迁 Python 和控制台、验证启动入口，然后上传带 SHA-256 校验文件的 ZIP。包针对单卡推理，自带 CPU 和 HIP 视觉程序，打包时检查两个程序能否启动。模型和视觉投影器（`mmproj`）仍需自行提供。
 2. 在该次运行的 **Artifacts** 下载 ZIP 和校验文件，解压到新目录。先用同一份 GGUF 测普通 Q8，再用实验参数测混合 KV。Actions 不加载模型；工作流成功只说明包能构建、归档并通过无 GPU 的加载检查。
 3. 需要发版时重跑，填一个没用过的标签，例如 `v0.20.0-gfx1100-v4.1`。只有打包和校验都成功后，才会在 **Releases** 创建带 ZIP 和校验文件的草稿预发布；发布按钮留给仓库所有者。想让试用包和发版包源代码相同，选同一个提交所在的分支，期间不要改动该分支。工作流依赖 fork 允许执行 Actions，并允许发版任务使用 `GITHUB_TOKEN` 写入 Releases。

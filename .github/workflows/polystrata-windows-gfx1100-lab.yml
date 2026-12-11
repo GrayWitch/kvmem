@@ -158,4 +158,4 @@ jobs:
           gh release create "$RELEASE_TAG" "$stem" "$stem.sha256" \
             --target "$GITHUB_SHA" --draft --prerelease \
             --title "KVMem Windows gfx1100 experiment ${PACKAGE_VERSION}" \
-            --notes 'Windows x64 AMD HIP (gfx1100), text inference. Bundled runtime, no model weights. Builds and passes no-GPU package checks in Actions; GPU inference and performance are not certified. Q8 KV remains the default. Qwen4 mixed V4 is experimental and requires --qwen4-kv-v4 --no-graphs with q8_0.'
+            --notes 'Windows x64 AMD HIP (gfx1100) with CPU and HIP vision executables. Bundled runtime, no model or vision projector weights. Builds and passes no-GPU package checks in Actions; GPU inference and performance are not certified. Q8 KV remains the default. Qwen4 mixed V4 is experimental and requires --qwen4-kv-v4 --no-graphs with q8_0.'

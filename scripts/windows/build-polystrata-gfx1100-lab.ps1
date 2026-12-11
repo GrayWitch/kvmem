@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$RocmRoot,
     [ValidateRange(1,16)][int]$Jobs = 4,
-    [switch]$WorkerOnly
+    [switch]$WorkerOnly,
+    [switch]$WithVision
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
@@ -35,14 +36,15 @@ $unixClang = $clang.Replace('\','/')
 $unixClangxx = $clangxx.Replace('\','/')
 $unixKvmem = (Join-Path $root 'kvmem').Replace('\','/')
 $testSetting = if ($WorkerOnly) { 'OFF' } else { 'ON' }
+$rocmFlags = '--rocm-path="' + $unixRocm + '" --rocm-device-lib-path="' + $unixBitcode + '"'
+$hipToolchain = @("-DCMAKE_C_COMPILER:FILEPATH=$unixClang","-DCMAKE_CXX_COMPILER:FILEPATH=$unixClangxx",
+    "-DCMAKE_HIP_COMPILER:FILEPATH=$unixClangxx","-DCMAKE_HIP_COMPILER_ROCM_ROOT:PATH=$unixRocm",
+    "-DCMAKE_PREFIX_PATH:PATH=$unixRocm","-DCMAKE_HIP_FLAGS=$rocmFlags")
 $cmake = @('-S',(Join-Path $source 'engine'),'-B',$build,'-G','Ninja',
     '-DCMAKE_BUILD_TYPE=Release','-DSTRATA_ENABLE_HIP=ON','-DSTRATA_ENABLE_CUDA=OFF',
     "-DSTRATA_BUILD_TESTS=$testSetting",'-DSTRATA_PORTABLE=ON','-DGGML_CCACHE=OFF',
     '-DSTRATA_BUILD_SPLIT=OFF','-DSTRATA_NATIVE_EXPERTS=ON',
-    '-DCMAKE_HIP_ARCHITECTURES=gfx1100',"-DSTRATA_KVMEM_SOURCE_DIR:PATH=$unixKvmem",
-    "-DCMAKE_C_COMPILER:FILEPATH=$unixClang","-DCMAKE_CXX_COMPILER:FILEPATH=$unixClangxx","-DCMAKE_HIP_COMPILER:FILEPATH=$unixClangxx",
-    "-DCMAKE_HIP_COMPILER_ROCM_ROOT:PATH=$unixRocm","-DCMAKE_PREFIX_PATH:PATH=$unixRocm",
-    ('-DCMAKE_HIP_FLAGS=--rocm-path="' + $unixRocm + '" --rocm-device-lib-path="' + $unixBitcode + '"'))
+    '-DCMAKE_HIP_ARCHITECTURES=gfx1100',"-DSTRATA_KVMEM_SOURCE_DIR:PATH=$unixKvmem") + $hipToolchain
 & cmake @cmake
 if ($LASTEXITCODE -ne 0) { throw 'Windows HIP configuration failed' }
 $targets = @('strata-poly')
@@ -50,6 +52,23 @@ if (!$WorkerOnly) { $targets += @('poly_qwen4_test','poly_kvmem_history_test','p
 & cmake --build $build --parallel $Jobs --target @targets
 if ($LASTEXITCODE -ne 0) { throw 'Windows HIP build failed' }
 Write-Host "Worker: $(Join-Path $build 'strata-poly.exe')"
+if ($WithVision) {
+    $visionRoot = Join-Path $source 'terminal/tools/vision'
+    $visionCmake = @('-S',$visionRoot,'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',
+        '-DSTRATA_PORTABLE=ON','-DSTRATA_VISION_CUDA=OFF')
+    foreach ($backend in @('cpu','hip')) {
+        $visionBuild = Join-Path $lab "vision-$backend-windows"
+        $variant = if ($backend -eq 'hip') {
+            @('-DSTRATA_VISION_HIP=ON','-DSTRATA_VISION_HIP_ARCHS=gfx1100',"-DCMAKE_CXX_FLAGS=$rocmFlags") + $hipToolchain
+        } else {
+            @('-DSTRATA_VISION_HIP=OFF','-DCMAKE_C_COMPILER=cl','-DCMAKE_CXX_COMPILER=cl')
+        }
+        & cmake @visionCmake -B $visionBuild @variant
+        if ($LASTEXITCODE -ne 0) { throw "Windows $backend vision configuration failed" }
+        & cmake --build $visionBuild --parallel $Jobs --target strata-vision
+        if ($LASTEXITCODE -ne 0) { throw "Windows $backend vision build failed" }
+    }
+}
 if (!$WorkerOnly) {
     Write-Host "Run when the GPU is available: ctest --test-dir `"$build`" --output-on-failure -R `"^(poly_qwen4_test|poly_kvmem_history_test|poly_kvmem_sessions_test)$`""
 }
