@@ -133,7 +133,8 @@ NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers', MCP_OPT
           'radiance': {'--http-threads'}, 'ninfer': {'--threads', '--cuda-graph-allowance-mib'},
           'polystrata': {'--threads', '--elastic-headroom-mib', '--elastic-physical-reserve-mib',
                         '--attn-requant', '--expert-swaps', MCP_OPTIONS['polystrata']}}
-NATIVE_SWITCHES = {'polystrata': {'--elastic-experts', '--elastic-experts-headroom', '--loop-bf16'}}
+NATIVE_SWITCHES = {'polystrata': {'--elastic-experts', '--elastic-experts-headroom', '--loop-bf16',
+                                '--qwen4-kv-v4', '--no-graphs'}}
 
 
 def without_secrets(data):
@@ -374,5 +375,7 @@ def normalize(data, backends, *, path_root=None):
         if flag == '--elastic-physical-reserve-mib' and not 256 <= int(args[index]) <= 4096:
             raise ValueError('Elastic physical reserve must be 256..4096 MiB')
         index += 1
+    if '--qwen4-kv-v4' in seen and ('--no-graphs' not in seen or p.get('KvType', 'q8_0') != 'q8_0'):
+        raise ValueError('WorkerArgs --qwen4-kv-v4 requires --no-graphs and KvType q8_0')
     validate_recall(p)
     return {'schema_version': 1, 'parameters': p}

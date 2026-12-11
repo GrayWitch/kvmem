@@ -68,6 +68,16 @@ class PolyStrataPlanTest(unittest.TestCase):
         self.assertNotIn('local-secret', json.dumps(p))
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
+    def test_experimental_v4_requires_q8_and_eager_mode(self):
+        flags = ['--qwen4-kv-v4', '--no-graphs']
+        args = self.plan(KvType='q8_0', WorkerArgs=flags)['argv']
+        self.assertEqual(args[args.index('--') + 1:], flags)
+        for kv_type, options in [('q8_0', flags[:1]), ('f16', flags)]:
+            with self.subTest(kv_type=kv_type, options=options):
+                with self.assertRaisesRegex(ValueError, 'requires --no-graphs and KvType q8_0'):
+                    self.plan(KvType=kv_type, WorkerArgs=options)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_scoring_flags_are_translated(self):
         p = self.plan(QueryScorer='meanq-cosine')
         args = p['argv']

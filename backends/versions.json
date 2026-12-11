@@ -264,7 +264,7 @@
     "base_commit": "7cef9524a6e938cc12a62da17e0380333938b05d",
     "license_file": "backends/polystrata/LICENSE",
     "local_changes": "Rebased onto PolyStrata v0.2.20-poly.10 (df2c3ff3) with KVMem native memory integration for Qwen35MoE, Qwen4-35B-A3B (qwen4exp), Gemma 4, and Inkling 2 Mini (FP16/FP8/Q8_0 KV, QSA indexer pool & PLE state checkpointing, unified symmetric auto keep bands, Tier-2 attend_batch logical page_starts prefill, Terminal frontend with multimodal GeneratedHistory and live prefill progress, monitor and chat contracts, and multi-session batching); KVMem owns the KV budget (no upstream KV growth or VRAM pool under KVMem).; KVMem's KV payload and buffers are reserved before the expert arena is sized; --kvmem-plan-budget quotes the largest KVMem budget for the loaded card; attention takes the q8 path from the plane, not from the option; each request states its KVMem admission at the boundary; KVMem refuses its incompatible modes where its caches are built",
-    "patched_tree": "466b12a29f965e6d3142949927eaea030a3a036b",
+    "patched_tree": "a084132dc4bfffa6e4a336313b12da9c2574df99",
     "patches": [
       {
         "id": "kvmem",
@@ -523,6 +523,16 @@
         ],
         "after_tree": "466b12a29f965e6d3142949927eaea030a3a036b",
         "source": "Allow valid thinking-budget hold continuation chains (segments ending in stop/length with all preceding segments finishing in hold, excluding close_retried, markup_retried, forced_text, nonfinite, recovery, loop, repeat, timeout, cancel) to publish raw_ids to generated_history.output so the next turn preserves exact original tokens with zero BPE drift; add positive (2-pass Qwen4 tool_call, 2-pass hold->length, 3-pass split UTF-8, compact_think=False text & tool_call) and negative regression tests in test_kvmem.py."
+      },
+      {
+        "id": "qwen4-v4-experimental",
+        "path": "backends/patches/polystrata-poly11-qwen4-v4-experimental.patch",
+        "sha256": "11174a116db689be89e213cd4f044581b505fbf5e8aa7f2c279878a8f94f8830",
+        "requires": [
+          "kvmem-thinking-hold-history"
+        ],
+        "after_tree": "a084132dc4bfffa6e4a336313b12da9c2574df99",
+        "source": "Opt-in HIP Qwen4 KVMem Q8_0 K / Q4_0 V, a distinct archive layout and packed QSA readers."
       }
     ]
   }

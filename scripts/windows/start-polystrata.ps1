@@ -116,6 +116,9 @@ foreach($key in $map.Keys) {
 }
 $kv=Setting 'KvType' 'f16'
 if($kv -notin @('f16','q8_0','int8','int8k','fp8')) { throw 'PolyStrata KV formats: Qwen4/Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0' }
+if ($WorkerArgs -ccontains '--qwen4-kv-v4' -and (!$useHip -or $kv -ne 'q8_0' -or $WorkerArgs -cnotcontains '--no-graphs')) {
+    throw '[KVMEM_CONFIG] --qwen4-kv-v4 requires AMD HIP, -KvType q8_0 and --no-graphs'
+}
 $arguments+=@('--kv-type',$kv,'--mtp-drafts',[string]$count)
 if($layerwise){$arguments+=@('--draft-method',$mode)}
 $draft=Setting 'DraftModel' ''

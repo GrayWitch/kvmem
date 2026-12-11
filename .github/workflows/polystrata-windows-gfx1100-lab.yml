@@ -1,0 +1,148 @@
+name: Package experimental Windows HIP (gfx1100)
+
+on:
+  push:
+    branches: [codex/polystrata-gfx1100-v4]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional new tag, e.g. v0.20.0-gfx1100-v4.1; creates a draft prerelease'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate package version
+        id: version
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          if [[ -n "$RELEASE_TAG" ]]; then
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9][A-Za-z0-9._+-]{0,63}$ ]] || ! git check-ref-format "refs/tags/$RELEASE_TAG"; then
+              echo 'Expected a new tag such as v0.20.0-gfx1100-v4.1' >&2
+              exit 1
+            fi
+            version=${RELEASE_TAG#v}
+          else
+            version="$(tr -d '\r\n' < VERSION)-gfx1100-v4.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build unified console UI
+        run: python3 scripts/build-webui.py --output build/console-ui
+      - uses: actions/upload-artifact@v5
+        with:
+          name: gfx1100-console-ui
+          path: build/console-ui/
+          if-no-files-found: error
+          retention-days: 3
+
+  package:
+    needs: prepare
+    runs-on: windows-2022
+    timeout-minutes: 150
+    env:
+      ROCM_VERSION: '10.2.0a20260930'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/download-artifact@v5
+        with:
+          name: gfx1100-console-ui
+          path: build/console-ui
+      - name: Prepare pinned PolyStrata and AMD toolchain
+        shell: pwsh
+        run: |
+          python scripts/prepare-polystrata-lab.py
+          if ($LASTEXITCODE) { throw 'Pinned PolyStrata preparation failed' }
+          python -m pip install --no-cache-dir -r build/polystrata-q4-gfx1100/source/terminal/requirements-build.txt
+          if ($LASTEXITCODE) { throw 'CMake/Ninja installation failed' }
+          $sdk = Join-Path $env:RUNNER_TEMP 'rocm-gfx1100'
+          python -m venv $sdk
+          if ($LASTEXITCODE) { throw 'SDK environment creation failed' }
+          $sdkPython = Join-Path $sdk 'Scripts/python.exe'
+          & $sdkPython -m pip install --no-cache-dir --index-url https://nightly.repo.amd.com/rocm/whl-next/ "rocm[libraries,devel,device-gfx1100]==$env:ROCM_VERSION"
+          if ($LASTEXITCODE) { throw 'AMD TheRock SDK installation failed' }
+          & $sdkPython -m rocm_sdk init
+          if ($LASTEXITCODE) { throw 'AMD TheRock SDK initialization failed' }
+          $rocmRoot = & $sdkPython -m rocm_sdk path --root
+          if ($LASTEXITCODE -or !$rocmRoot) { throw 'AMD TheRock SDK root not found' }
+          $rocmRoot = (Resolve-Path -LiteralPath $rocmRoot).Path
+          "ROCM_ROOT=$rocmRoot" >> $env:GITHUB_ENV
+      - name: Build bundle and validate without loading a model
+        shell: pwsh
+        env:
+          PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          ./scripts/windows/package-polystrata-gfx1100-lab.ps1 `
+            -RocmRoot $env:ROCM_ROOT -RocmVersion $env:ROCM_VERSION `
+            -ChatUiDir build/console-ui -Version $env:PACKAGE_VERSION
+      - uses: actions/upload-artifact@v5
+        with:
+          name: kvmem-windows-gfx1100-${{ needs.prepare.outputs.version }}
+          path: |
+            build/polystrata-q4-gfx1100/dist/*.zip
+            build/polystrata-q4-gfx1100/dist/*.sha256
+          if-no-files-found: error
+          compression-level: 0 # the package is already a ZIP
+          retention-days: 14
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    needs: [prepare, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: windows-gfx1100-release-${{ inputs.release_tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: kvmem-windows-gfx1100-${{ needs.prepare.outputs.version }}
+          path: dist
+      - name: Verify ZIP and create draft prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        working-directory: dist
+        run: |
+          stem="kvmem-windows-gfx1100-${PACKAGE_VERSION}.zip"
+          sha256sum --check "$stem.sha256"
+          if [[ $(stat -c '%s' "$stem") -ge 2147483648 ]]; then
+            echo 'ZIP is too large for a single GitHub Release asset.' >&2
+            exit 1
+          fi
+          api="repos/$GH_REPO/git/ref/tags/$RELEASE_TAG"
+          if lookup=$(gh api "$api" 2>&1); then
+            echo "Tag already exists: $RELEASE_TAG. Choose a new tag." >&2
+            exit 1
+          elif [[ "$lookup" != *'HTTP 404'* ]]; then
+            printf '%s\n' "$lookup" >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" "$stem" "$stem.sha256" \
+            --target "$GITHUB_SHA" --draft --prerelease \
+            --title "KVMem Windows gfx1100 experiment ${PACKAGE_VERSION}" \
+            --notes 'Windows x64 AMD HIP (gfx1100), text inference. Bundled runtime, no model weights. Builds and passes no-GPU package checks in Actions; GPU inference and performance are not certified. Q8 KV remains the default. Qwen4 mixed V4 is experimental and requires --qwen4-kv-v4 --no-graphs with q8_0.'

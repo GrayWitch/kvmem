@@ -116,6 +116,45 @@ class EngineSettingsTests(unittest.TestCase):
                 self.assertNotEqual(run_poly(shell, ['-Vision', '-VisionResidency', 'overlay',
                     '-RecallStrategy', 'layerwise', '-VisionWorker', str(poly_vision), '-Mmproj', str(poly_mmproj)]).returncode, 0)
 
+    def test_polystrata_experimental_v4_passes_to_hip_worker(self):
+        source = self.folder / 'poly-src'
+        (source / 'serve').mkdir(parents=True)
+        for name in ('server.py', 'kvmem.py'):
+            (source / 'serve' / name).touch()
+        tok = self.folder / 'poly-tok'
+        tok.mkdir()
+        for name in ('vocab.json', 'merges.txt', 'tokenizer.json', 'token_type.json', 'chat_template.jinja'):
+            (tok / name).touch()
+        worker = self.folder / 'strata-poly.exe'
+        model = self.folder / 'poly-model.gguf'
+        worker.touch()
+        model.touch()
+        worker_args_file = self.folder / 'v4-worker-args.json'
+        flags = ['--qwen4-kv-v4', '--no-graphs']
+
+        def run_poly(shell, kv_type, options, gpu='0'):
+            worker_args_file.write_text(json.dumps(options), encoding='ascii')
+            return subprocess.run([shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', str(ROOT / 'scripts/windows/start-backend.ps1'), '-Backend', 'polystrata',
+                '-PolystrataSource', str(source), '-Python', sys.executable,
+                '-Worker', str(worker), '-Model', str(model), '-Tokenizer', str(tok), '-Gpu', gpu,
+                '-KvType', kv_type, '-DryRun', '-WorkerArgsFile', str(worker_args_file)],
+                capture_output=True, encoding='utf-8', errors='replace', timeout=45)
+
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                plan = self.plan(run_poly(shell, 'q8_0', flags))
+                self.assertEqual(plan['gpu_backend'], 'hip')
+                args = plan['native_argv']
+                self.assertEqual(args[args.index('--kv') + 1], 'q8_0')
+                for flag in flags:
+                    self.assertEqual(args.count(flag), 1)
+                for kv_type, options, gpu in [('f16', flags, '0'), ('q8_0', flags[:1], '0'),
+                        ('q8_0', flags, 'GPU-00000000-0000-0000-0000-000000000001')]:
+                    invalid = run_poly(shell, kv_type, options, gpu)
+                    self.assertNotEqual(invalid.returncode, 0)
+                    self.assertIn('--qwen4-kv-v4 requires AMD HIP', invalid.stderr)
+
 
 del WorkerArgsTests
 

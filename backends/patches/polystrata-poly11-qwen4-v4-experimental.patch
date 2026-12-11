@@ -1,0 +1,546 @@
+diff --git a/engine/metal/src/poly/qwen4.cpp b/engine/metal/src/poly/qwen4.cpp
+index d684451..a56553a 100644
+--- a/engine/metal/src/poly/qwen4.cpp
++++ b/engine/metal/src/poly/qwen4.cpp
+@@ -409,7 +409,8 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
+ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                    float* out, float* part_buf, size_t part_floats,
+-                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
++                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
++                   const block_q4_0*) {
+     if (rows <= 0) return;
+     const int G = n_head / n_kv;
+     if (dim <= 0 || dim > 256 || (dim % 32) != 0 || G < 1 || G > 16 || n_head % n_kv != 0)
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index fb25813..08e8507 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -2975,6 +2975,14 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
+     }
+     if (o.memory.budget && !o.layer_split.empty())
+         throw std::runtime_error("KVMem layer splitting is not qualified; select one GPU");
++    if (o.memory.qwen4_v4) {
++#if !defined(STRATA_USE_HIP)
++        throw std::invalid_argument("--qwen4-kv-v4 requires the HIP backend");
++#else
++        if (!qwen4 || !o.memory.budget || o.kv_format != KvFmt::kQ8_0 || o.graphs)
++            throw std::invalid_argument("--qwen4-kv-v4 requires Qwen4, KVMem, --kv q8_0 and --no-graphs");
++#endif
++    }
+     if (o.memory.budget && o.kv_format == KvFmt::kQ4_0)
+         throw std::invalid_argument("--kv q4_0 cannot be combined with KVMem");
+ #endif
+diff --git a/engine/src/poly/kvmem.cpp b/engine/src/poly/kvmem.cpp
+index 869ddf9..1e5ba1b 100644
+--- a/engine/src/poly/kvmem.cpp
++++ b/engine/src/poly/kvmem.cpp
+@@ -98,12 +98,15 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+     auto& layout = descriptor_.layout;
+     const bool q8 = !inkling && (engine.opt_.kv_format == KvFmt::kQ8_0 || engine.opt_.kv_format == KvFmt::kInt8 || engine.opt_.kv_format == KvFmt::kInt8K);
+     const bool mixed = !inkling && engine.opt_.kv_format == KvFmt::kInt8K;
++    const bool v4 = options_.qwen4_v4;
++    require(!v4 || (qwen4 && q8 && !mixed), "KVMem V4 requires Qwen4 Q8 keys");
+     const bool has_idx = std::any_of(planes_.begin(), planes_.end(), [](const KvmemPlane& p) { return p.idx_pool != nullptr; });
+     layout.format = inkling ? (fp8 ? "polystrata-inkling2-native-fp8-v1" :
+         inkling_q8 ? "polystrata-inkling2-native-q8_0-v1" : "polystrata-inkling2-native-f16-v1") :
+         gemma ? (mixed ? "polystrata-gemma4-native-int8k-v1" :
+         q8 ? "polystrata-gemma4-native-int8-v1" : "polystrata-gemma4-native-f16-v1") :
+-        qwen4 ? (q8 ? "polystrata-qwen4-native-q8_0-v1" : "polystrata-qwen4-native-f16-v1") :
++        qwen4 ? (v4 ? "polystrata-qwen4-native-q8-v4_0-v1" :
++                 q8 ? "polystrata-qwen4-native-q8_0-v1" : "polystrata-qwen4-native-f16-v1") :
+         q8 ? "polystrata-qwen35-native-q8_0-v1" : "polystrata-qwen35-native-f16-v1";
+     layout.version = 1;
+     layout.block_tokens = block_tokens;
+@@ -118,7 +121,8 @@ KvmemMemory::KvmemMemory(Engine& engine, std::vector<KvmemPlane> planes,
+         if (q8) {
+             add(plane.layer,kvmem::PayloadPlaneKind::Key,plane.key_codes,key_width_,1);
+             add(plane.layer,kvmem::PayloadPlaneKind::KeyScale,plane.key_scales,key_width_/32*2,2);
+-            if (mixed) add(plane.layer,kvmem::PayloadPlaneKind::Value,plane.values,uint64_t(key_width_)*2,2);
++            if (v4) add(plane.layer,kvmem::PayloadPlaneKind::Value,plane.value_q4,key_width_/32*sizeof(block_q4_0),2);
++            else if (mixed) add(plane.layer,kvmem::PayloadPlaneKind::Value,plane.values,uint64_t(key_width_)*2,2);
+             else {
+                 add(plane.layer,kvmem::PayloadPlaneKind::Value,plane.value_codes,key_width_,1);
+                 add(plane.layer,kvmem::PayloadPlaneKind::ValueScale,plane.value_scales,key_width_/32*2,2);
+@@ -229,7 +233,8 @@ void KvmemMemory::rebind(std::vector<KvmemPlane> planes) {
+         if(q8) {
+             payload_.push_back(reinterpret_cast<uint8_t*>(p.key_codes));
+             payload_.push_back(reinterpret_cast<uint8_t*>(p.key_scales));
+-            if (mixed) payload_.push_back(reinterpret_cast<uint8_t*>(p.values));
++            if (options_.qwen4_v4) payload_.push_back(static_cast<uint8_t*>(p.value_q4));
++            else if (mixed) payload_.push_back(reinterpret_cast<uint8_t*>(p.values));
+             else {
+                 payload_.push_back(reinterpret_cast<uint8_t*>(p.value_codes));
+                 payload_.push_back(reinterpret_cast<uint8_t*>(p.value_scales));
+diff --git a/engine/src/poly/kvmem.hpp b/engine/src/poly/kvmem.hpp
+index 901546f..e23de99 100644
+--- a/engine/src/poly/kvmem.hpp
++++ b/engine/src/poly/kvmem.hpp
+@@ -26,6 +26,7 @@ class Engine;
+ struct KvmemRowMove;
+ 
+ struct KvmemOptions {
++    bool qwen4_v4 = false; // opt-in: Q8 key and Q4_0 value planes
+     uint32_t block_tokens = 32; // startup-fixed token management granularity
+     uint32_t budget = 0, reserve = 1024;
+     uint32_t sink = 0, recent = 0; // 0 = unified auto
+@@ -59,6 +60,7 @@ struct KvmemPlane {
+     float* idx_pool = nullptr;
+     uint32_t idx_block = 0;
+     uint32_t idx_dim = 0;
++    void* value_q4 = nullptr;
+ };
+ 
+ struct StoredQueryTensor {
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index c34ebc5..b433537 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -3019,6 +3019,7 @@ void usage() {
+ #endif
+ #ifdef STRATA_KVMEM
+     std::fprintf(stderr,
++        "  --qwen4-kv-v4          experimental Q8 keys / Q4_0 values for Qwen4 KVMem (HIP, --kv q8_0 --no-graphs)\n"
+         "KVMem (opt-in, qwen35moe/qwen4exp/gemma4/inkling2, single CUDA/HIP GPU, F16/Q8/FP8/INT8 KV, native batch 1..8):\n"
+         "  --kvmem-budget B --kvmem-gen-reserve R --kvmem-host-mib H\n"
+         "  --kvmem-sink-tokens N|auto --kvmem-recent-tokens N|auto (0/auto/omitted = auto: 1%% B in [1024,2048], <= B/4, >= 1 block; positive N rounds up to --kvmem-block-tokens)\n"
+@@ -3486,6 +3487,7 @@ int main(int argc, char** argv) {
+ #ifdef STRATA_KVMEM
+         else if (a == "--kvmem-plan-budget") plan_budget = true;
+         else if (a == "--kvmem-block-tokens") o.memory.block_tokens = uint32_t(integer(64));
++        else if (a == "--qwen4-kv-v4") o.memory.qwen4_v4 = true;
+         else if (a == "--kvmem-budget") o.memory.budget = uint32_t(integer(INT32_MAX));
+         else if (a == "--kvmem-gen-reserve") o.memory.reserve = uint32_t(integer(INT32_MAX));
+         else if (a == "--kvmem-history-reuse") o.memory.history_reuse = true;
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index 5c83206..c6bd8fe 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -726,8 +726,15 @@ void Qwen4::alloc_caches() {
+             } else if (opt_.kv_format == KvFmt::kQ8_0) {
+                 S.k_codes = (int8_t*) kv_alloc(codes_row, 1);
+                 S.k_scales = (uint16_t*) kv_alloc(scales_row, 1);
+-                S.v_codes = (int8_t*) kv_alloc(codes_row, 1);
+-                S.v_scales = (uint16_t*) kv_alloc(scales_row, 1);
++#ifdef STRATA_KVMEM
++                if (opt_.memory.qwen4_v4) {
++                    S.v_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
++                } else
++#endif
++                {
++                    S.v_codes = (int8_t*) kv_alloc(codes_row, 1);
++                    S.v_scales = (uint16_t*) kv_alloc(scales_row, 1);
++                }
+                 if (ring > 0 && !axes_) {
+                     const size_t full = (size_t) opt_.max_context;
+                     S.h_k_codes = (int8_t*) hmalloc(full * codes_row, "pinned RAM attention k_codes");
+@@ -1091,10 +1098,18 @@ void Qwen4::init_memory() {
+             planes.push_back({uint32_t(il), s.keys, s.vals, s.k_codes, s.k_scales, s.v_codes, s.v_scales,
+                               b.idx_block > 0 ? s.idx_pool : nullptr,
+                               uint32_t(b.idx_block > 0 ? b.idx_block : 0),
+-                              uint32_t(b.idx_block > 0 ? idx_dim_ : 0)});
++                              uint32_t(b.idx_block > 0 ? idx_dim_ : 0), s.v_q4});
+         }
+     if (memory_) memory_->rebind(std::move(planes));
+     else memory_ = std::make_shared<KvmemMemory>(*this, std::move(planes), n_head_, n_kv_, head_dim_, attn_scale_);
++    if (opt_.memory.qwen4_v4 && !v4_dense_codes_) {
++        const size_t width = size_t(n_kv_) * head_dim_;
++        const size_t cap = size_t(cache_capacity());
++        v4_dense_codes_ = (int8_t*) dmalloc(cap * width, "Qwen4 V4 dense scratch codes");
++        v4_dense_scales_ = (uint16_t*) dmalloc(cap * (width / 32) * 2, "Qwen4 V4 dense scratch scales");
++        std::fprintf(stderr, "KVMEM_QWEN4_KV keys=q8_0 values=q4_0 dense_scratch_bytes=%zu\n",
++                     cap * (width + width / 32 * 2));
++    }
+     if (!memory_stats_all_) {
+         memory_groups_ = size_t(cache_capacity()) / opt_.memory.block_tokens + 1;
+         const size_t key_count = memory_groups_ * n_attn_ * n_kv_ * head_dim_;
+@@ -1916,7 +1931,15 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
+         return;
+     }
+     const int kv_stride = n_kv_ * head_dim_;
+-    if (opt_.kv_format == KvFmt::kQ4_0) {
++    if (opt_.kv_format == KvFmt::kQ8_0 && S.v_q4) {
++        if (at) {
++            store_q8_at(k_, S.k_codes, S.k_scales, kv_stride, at, n, 0, st_);
++            store_q4_at(v_, S.v_q4, kv_stride, at, n, 0, st_);
++        } else {
++            store_q8(k_, S.k_codes, S.k_scales, kv_stride, compact, n, st_);
++            store_q4(v_, S.v_q4, kv_stride, compact, n, st_);
++        }
++    } else if (opt_.kv_format == KvFmt::kQ4_0) {
+         const int nb = kv_stride / 32;
+         if (at) {
+             store_q4_at(k_, S.k_q4, kv_stride, at, n, 0, st_);
+@@ -2655,7 +2678,9 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+     attn_store(B, S, pos, n, qkv_proj_done);
+ 
+     const Kvq8 kq8 = q8 ? Kvq8{S.k_codes, S.k_scales, kv_rs_} : Kvq8{};
+-    const Kvq8 vq8 = q8 ? Kvq8{S.v_codes, S.v_scales, kv_rs_} : Kvq8{};
++    const block_q4_0* vq4 = opt_.kv_format == KvFmt::kQ8_0 ? S.v_q4 : nullptr;
++    const Kvq8 vq8 = vq4 && !use_qsa ? unpack_v4_dense(vq4, compact + n)
++                                   : q8 ? Kvq8{S.v_codes, S.v_scales, kv_rs_} : Kvq8{};
+     const uint16_t* kc = q8 ? nullptr : S.keys;
+     const uint16_t* vc = q8 ? nullptr : S.vals;
+ 
+@@ -2675,7 +2700,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+                         top_blocks, B.idx_block, compact + off, m, st_, at);
+             q4_qsa_attend(q_ + (size_t) off * hq, kc, vc, kq8, vq8, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                           att_ + (size_t) off * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
+-                          attn_scale_, 0, st_);
++                          attn_scale_, 0, st_, vq4);
+         }
+     } else if (n >= kStageRows) {
+         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
+@@ -2721,6 +2746,13 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+     }
+ }
+ 
++Kvq8 Qwen4::unpack_v4_dense(const block_q4_0* packed, int64_t rows) {
++    if (!packed || !v4_dense_codes_ || rows < 1 || rows > cache_capacity())
++        throw std::logic_error("invalid Qwen4 V4 dense fallback extent");
++    dequant_q4_to_q8(packed, v4_dense_codes_, v4_dense_scales_, n_kv_ * head_dim_, int(rows), st_);
++    return {v4_dense_codes_, v4_dense_scales_, 0};
++}
++
+ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n) {
+     const int slot_idx = (int) (&S - slots_.data());
+     const long long* at = at_;
+@@ -2830,6 +2862,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n) {
+             continue;
+         }
+         Kvq8 kq{}, vq{};
++        auto* vq4 = q8 && S.v_q4 ? (block_q4_0*) seq_buf(r.seq, S.v_q4) : nullptr;
+         uint16_t *kc = nullptr, *vc = nullptr;
+         if (q4) {
+             kq = {(int8_t*) seq_buf(r.seq, S.k_codes), (uint16_t*) seq_buf(r.seq, S.k_scales), 0};
+@@ -2842,9 +2875,13 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n) {
+             dequant_q4_to_q8(vb, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, m, st_, ai);
+         } else if (q8) {
+             kq = {(int8_t*) seq_buf(r.seq, S.k_codes), (uint16_t*) seq_buf(r.seq, S.k_scales), kv_rs_};
+-            vq = {(int8_t*) seq_buf(r.seq, S.v_codes), (uint16_t*) seq_buf(r.seq, S.v_scales), kv_rs_};
+             store_q8_at(k_ + (size_t) i * kv, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, ai, m, 0, st_, kv_rs_);
+-            store_q8_at(v_ + (size_t) i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, ai, m, 0, st_, kv_rs_);
++            if (vq4) {
++                store_q4_at(v_ + (size_t) i * kv, vq4, (int) kv, ai, m, 0, st_);
++            } else {
++                vq = {(int8_t*) seq_buf(r.seq, S.v_codes), (uint16_t*) seq_buf(r.seq, S.v_scales), kv_rs_};
++                store_q8_at(v_ + (size_t) i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, ai, m, 0, st_, kv_rs_);
++            }
+         } else {
+             kc = (uint16_t*) seq_buf(r.seq, S.keys);
+             vc = (uint16_t*) seq_buf(r.seq, S.vals);
+@@ -2856,7 +2893,9 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n) {
+         if (auto* memory = sequence_memory(r.seq)) compact = memory->compact_position(r.pos);
+ #endif
+         const int sized = seq_sized(r.seq, r.pos, m);
+-        if (B.idx_block > 0 && sized > idx_top_k_) {
++        const bool use_qsa = B.idx_block > 0 && sized > idx_top_k_;
++        if (vq4 && !use_qsa) vq = unpack_v4_dense(vq4, compact + m);
++        if (use_qsa) {
+             const int max_blocks = sized / B.idx_block;
+             const float* pool = (const float*) seq_buf(r.seq, S.idx_pool);
+             q4_qsa_score(idx_q_ + (size_t) i * iq, pool, score_, max_blocks, max_blocks,
+@@ -2865,7 +2904,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n) {
+                         qsa_top_blocks(B.idx_block), B.idx_block, compact, m, st_, ai);
+             q4_qsa_attend(q_ + (size_t) i * hq, kc, vc, kq, vq, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                           att_ + (size_t) i * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
+-                          attn_scale_, 0, st_);
++                          attn_scale_, 0, st_, vq4);
+         } else if (!(fdec_ && compact >= fdec_from_ &&
+                      (codes ? fdec_q8(q_ + (size_t) i * hq, kq, vq, compact, m, ai, sized, att_ + (size_t) i * hq,
+                                       head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)
+diff --git a/engine/src/poly/qwen4.cu b/engine/src/poly/qwen4.cu
+index 8b4c39a..ab3218a 100644
+--- a/engine/src/poly/qwen4.cu
++++ b/engine/src/poly/qwen4.cu
+@@ -739,10 +739,15 @@ __device__ __forceinline__ void load_k8(const uint16_t* keys, Kvq8 kq8, size_t r
+     }
+ }
+ 
+-template <bool IS_Q8>
++template <bool IS_Q8, bool IS_V4>
+ __device__ __forceinline__ float load_v1(const uint16_t* vals, Kvq8 vq8, size_t row, int kvh, int n_kv,
+-                                         int dim, int d) {
+-    if constexpr (IS_Q8) {
++                                         int dim, int d, const block_q4_0* vq4) {
++    if constexpr (IS_V4) {
++        const size_t offset = row * (size_t) n_kv * dim + (size_t) kvh * dim + d;
++        const auto& block = vq4[offset / 32];
++        const auto code = (block.qs[offset % 16] >> (offset % 32 >= 16 ? 4 : 0)) & 15;
++        return (int(code) - 8) * __half2float(__ushort_as_half(block.d));
++    } else if constexpr (IS_Q8) {
+         const size_t cs = vq8.rs ? vq8.rs : (size_t) n_kv * dim;
+         const size_t ss = cs >> 5;
+         const int8_t code = vq8.codes[row * cs + (size_t) kvh * dim + d];
+@@ -754,10 +759,10 @@ __device__ __forceinline__ float load_v1(const uint16_t* vals, Kvq8 vq8, size_t
+ }
+ 
+ // Split-K chunked sparse GQA decode kernel: grid = (n_chunks, n_kv, rows), block = 256.
+-template <bool IS_Q8, int G_MAX>
++template <bool IS_Q8, int G_MAX, bool IS_V4 = false>
+ __global__ void __launch_bounds__(256)
+ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ keys,
+-                           const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8,
++                           const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8, const block_q4_0* vq4,
+                            const int32_t* __restrict__ sel_ids, int sel_cap, const int32_t* __restrict__ sel_count,
+                            float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+                            int n_chunks, int dim, int n_head, int n_kv, float scale, int ring) {
+@@ -843,7 +848,7 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
+ #pragma unroll
+         for (int h = 0; h < G_MAX; ++h) acc[h] = 0.0f;
+         for (int c = 0; c < n_here; ++c) {
+-            const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
++            const float v = load_v1<IS_Q8, IS_V4>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid, vq4);
+             if ((G & 3) == 0) {
+                 const float4* p4 = reinterpret_cast<const float4*>(&spt[c][0]);
+ #pragma unroll
+@@ -898,10 +903,10 @@ q4_qsa_merge_kernel(const float* __restrict__ part_acc, const float* __restrict_
+ 
+ // Single-pass batched sparse GQA kernel for prefill (rows > 16): grid = (n_kv, rows), block = 256.
+ // G8: exactly eight query heads a KV head (Qwen4), the instance with the register path below.
+-template <bool IS_Q8, int G_MAX, bool G8 = false>
++template <bool IS_Q8, int G_MAX, bool G8 = false, bool IS_V4 = false>
+ __global__ void __launch_bounds__(256)
+ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restrict__ keys,
+-                           const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8,
++                           const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8, const block_q4_0* vq4,
+                            const int32_t* __restrict__ sel_ids, int sel_cap, const int32_t* __restrict__ sel_count,
+                            float* __restrict__ out, int dim, int n_head, int n_kv, float scale, int ring) {
+     __shared__ __align__(16) float sq[G_MAX][256];
+@@ -1044,7 +1049,7 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
+             for (int h = 0; h < G; ++h) acc[h] *= s_alpha[h];
+             if constexpr (g8) {
+                 for (int c = 0; c < n_here; ++c) {
+-                    const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
++                    const float v = load_v1<IS_Q8, IS_V4>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid, vq4);
+                     const float4 wa = *reinterpret_cast<const float4*>(&spt[c][0]);
+                     const float4 wb = *reinterpret_cast<const float4*>(&spt[c][4]);
+                     acc[0] = fmaf(wa.x, v, acc[0]);
+@@ -1058,7 +1063,7 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
+                 }
+             } else {
+                 for (int c = 0; c < n_here; ++c) {
+-                    const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
++                    const float v = load_v1<IS_Q8, IS_V4>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid, vq4);
+                     for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
+                 }
+             }
+@@ -2006,74 +2011,51 @@ void q4_qsa_attend_g8(bool on) { g_qsa_g8 = on; }
+ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                    float* out, float* part_buf, size_t part_floats,
+-                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
++                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream, const block_q4_0* vq4) {
+     if (rows <= 0) return;
+     const int G = n_head / n_kv;
+     if (dim <= 0 || dim > 256 || (dim % 32) != 0 || G < 1 || G > 16 || n_head % n_kv != 0)
+         throw std::invalid_argument("q4_qsa_attend: unsupported head geometry");
+-    const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
++    if (vq4 && (!kq8.codes || !kq8.scales || vq8.codes))
++        throw std::invalid_argument("q4_qsa_attend: packed values require Q8 keys and no unpacked values");
++    const bool is_q8 = (kq8.codes != nullptr && (vq8.codes != nullptr || vq4));
+     const int n_chunks = (sel_cap + kQsaChunk - 1) / kQsaChunk;
+     const size_t acc_floats = (size_t) rows * n_head * n_chunks * dim;
+     const size_t ml_floats = (size_t) rows * n_head * n_chunks;
+     const size_t need_floats = acc_floats + 2 * ml_floats;
+ 
+-    if (rows <= 16 && part_buf != nullptr && part_floats >= need_floats) {
+-        float* part_acc = part_buf;
+-        float* part_m = part_buf + acc_floats;
+-        float* part_l = part_m + ml_floats;
+-        const dim3 blocks(n_chunks, n_kv, rows);
+-        if (is_q8) {
++    const auto dispatch = [&]<bool Q8, bool V4>() {
++        if (rows <= 16 && part_buf != nullptr && part_floats >= need_floats) {
++            float* part_acc = part_buf;
++            float* part_m = part_buf + acc_floats;
++            float* part_l = part_m + ml_floats;
++            const dim3 blocks(n_chunks, n_kv, rows);
+             if (G <= 8)
+-                q4_qsa_attend_split_kernel<true, 8><<<blocks, 256, 0, cs(stream)>>>(
+-                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
++                q4_qsa_attend_split_kernel<Q8, 8, V4><<<blocks, 256, 0, cs(stream)>>>(
++                    q, keys, vals, kq8, vq8, vq4, sel_ids, sel_cap, sel_count,
+                     part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring);
+             else
+-                q4_qsa_attend_split_kernel<true, 16><<<blocks, 256, 0, cs(stream)>>>(
+-                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
++                q4_qsa_attend_split_kernel<Q8, 16, V4><<<blocks, 256, 0, cs(stream)>>>(
++                    q, keys, vals, kq8, vq8, vq4, sel_ids, sel_cap, sel_count,
+                     part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring);
++            q4_qsa_merge_kernel<<<dim3(n_head, rows), 256, 0, cs(stream)>>>(
++                part_acc, part_m, part_l, out, n_chunks, dim, n_head);
+         } else {
+-            if (G <= 8)
+-                q4_qsa_attend_split_kernel<false, 8><<<blocks, 256, 0, cs(stream)>>>(
+-                    q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+-                    part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring);
++            const dim3 blocks(n_kv, rows);
++            if (G == 8 && g_qsa_g8)
++                q4_qsa_attend_batch_kernel<Q8, 8, true, V4><<<blocks, 256, 0, cs(stream)>>>(
++                    q, keys, vals, kq8, vq8, vq4, sel_ids, sel_cap, sel_count, out, dim, n_head, n_kv, scale, ring);
++            else if (G <= 8)
++                q4_qsa_attend_batch_kernel<Q8, 8, false, V4><<<blocks, 256, 0, cs(stream)>>>(
++                    q, keys, vals, kq8, vq8, vq4, sel_ids, sel_cap, sel_count, out, dim, n_head, n_kv, scale, ring);
+             else
+-                q4_qsa_attend_split_kernel<false, 16><<<blocks, 256, 0, cs(stream)>>>(
+-                    q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+-                    part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring);
++                q4_qsa_attend_batch_kernel<Q8, 16, false, V4><<<blocks, 256, 0, cs(stream)>>>(
++                    q, keys, vals, kq8, vq8, vq4, sel_ids, sel_cap, sel_count, out, dim, n_head, n_kv, scale, ring);
+         }
+-        q4_qsa_merge_kernel<<<dim3(n_head, rows), 256, 0, cs(stream)>>>(
+-            part_acc, part_m, part_l, out, n_chunks, dim, n_head);
+-    } else {
+-        const dim3 blocks(n_kv, rows);
+-        if (G == 8 && g_qsa_g8) {
+-            if (is_q8)
+-                q4_qsa_attend_batch_kernel<true, 8, true><<<blocks, 256, 0, cs(stream)>>>(
+-                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+-                    out, dim, n_head, n_kv, scale, ring);
+-            else
+-                q4_qsa_attend_batch_kernel<false, 8, true><<<blocks, 256, 0, cs(stream)>>>(
+-                    q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+-                    out, dim, n_head, n_kv, scale, ring);
+-        } else if (is_q8) {
+-            if (G <= 8)
+-                q4_qsa_attend_batch_kernel<true, 8><<<blocks, 256, 0, cs(stream)>>>(
+-                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+-                    out, dim, n_head, n_kv, scale, ring);
+-            else
+-                q4_qsa_attend_batch_kernel<true, 16><<<blocks, 256, 0, cs(stream)>>>(
+-                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+-                    out, dim, n_head, n_kv, scale, ring);
+-        } else {
+-            if (G <= 8)
+-                q4_qsa_attend_batch_kernel<false, 8><<<blocks, 256, 0, cs(stream)>>>(
+-                    q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+-                    out, dim, n_head, n_kv, scale, ring);
+-            else
+-                q4_qsa_attend_batch_kernel<false, 16><<<blocks, 256, 0, cs(stream)>>>(
+-                    q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+-                    out, dim, n_head, n_kv, scale, ring);
+-        }
+-    }
++    };
++    if (vq4) dispatch.operator()<true, true>();
++    else if (is_q8) dispatch.operator()<true, false>();
++    else dispatch.operator()<false, false>();
+     launched("q4_qsa_attend");
+ }
+ 
+diff --git a/engine/src/poly/qwen4.hpp b/engine/src/poly/qwen4.hpp
+index a15100b..f45bd42 100644
+--- a/engine/src/poly/qwen4.hpp
++++ b/engine/src/poly/qwen4.hpp
+@@ -403,6 +403,10 @@ private:
+     int prefetched_m_ = 0;
+     float* part_out_ = nullptr;
+     float* part_ml_ = nullptr;
++    // An unpack buffer for the dense fallback only; sparse attention reads packed V directly.
++    int8_t* v4_dense_codes_ = nullptr;
++    uint16_t* v4_dense_scales_ = nullptr;
++    Kvq8 unpack_v4_dense(const block_q4_0* packed, int64_t rows);
+     block_q4_0* q4_stage_k_ = nullptr;
+     block_q4_0* q4_stage_v_ = nullptr;
+     int q4_stage_srows_ = 0;
+diff --git a/engine/src/poly/qwen4_kernels.hpp b/engine/src/poly/qwen4_kernels.hpp
+index 6aab9ce..611b224 100644
+--- a/engine/src/poly/qwen4_kernels.hpp
++++ b/engine/src/poly/qwen4_kernels.hpp
+@@ -109,7 +109,8 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
+ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                    float* out, float* part_buf, size_t part_floats,
+-                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
++                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
++                   const block_q4_0* vq4 = nullptr);
+ /// For tests: false makes q4_qsa_attend() take the general batch kernel for eight query heads a KV head too, the
+ /// code the eight-head instance stands in for, so the two can be compared bit for bit (default true).
+ void q4_qsa_attend_g8(bool on);
+diff --git a/engine/src/poly/qwen4_test.cu b/engine/src/poly/qwen4_test.cu
+index 639d609..b8c616d 100644
+--- a/engine/src/poly/qwen4_test.cu
++++ b/engine/src/poly/qwen4_test.cu
+@@ -494,6 +494,73 @@ void test_qsa_g8_bits(std::mt19937& rng) {
+     std::printf("PASS qsa_g8_bits (eight heads a KV head: %d outputs, the general kernel's bits)\n", checked);
+ }
+ 
++// Compare packed Q4_0 V with the same Q4_0 blocks expanded to the engine's
++// Q8-style reader. Selected rows cross blocks and heads, and hit both kernels.
++void test_qsa_v4(std::mt19937& rng) {
++    constexpr int dim = 128, n_kv = 2, n_head = 16, cells = 331, rows = 23, sel_cap = 257;
++    constexpr int width = n_kv * dim;
++    auto q = rand_vec((size_t) rows * n_head * dim, rng, 0.5f);
++    auto key = rand_vec((size_t) cells * width, rng, 0.5f);
++    auto value = rand_vec((size_t) cells * width, rng, 0.5f);
++    std::vector<int32_t> sel((size_t) rows * sel_cap), cnt(rows);
++    for (int r = 0; r < rows; ++r) {
++        cnt[r] = r == 0 ? 1 : r == 1 ? sel_cap : 33 + (int) (rng() % (sel_cap - 32));
++        for (int i = 0; i < sel_cap; ++i) sel[(size_t) r * sel_cap + i] = (int) (rng() % cells);
++    }
++    auto upload = []<class T>(const std::vector<T>& host) {
++        T* device = nullptr;
++        ck(cudaMalloc(&device, host.size() * sizeof(T)), "qsa_v4 alloc");
++        ck(cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice), "qsa_v4 upload");
++        return device;
++    };
++    auto* dq = upload(q);
++    auto* dk = upload(key);
++    auto* dv = upload(value);
++    auto* ds = upload(sel);
++    auto* dc = upload(cnt);
++    int8_t *kc, *vc;
++    uint16_t *ks, *vs;
++    block_q4_0* v4;
++    float *out, *part;
++    constexpr size_t scales = (size_t) cells * width / 32;
++    constexpr size_t part_floats = (size_t) 7 * n_head * sel_cap * (dim + 2);
++    ck(cudaMalloc(&kc, key.size()), "qsa_v4 key codes");
++    ck(cudaMalloc(&vc, value.size()), "qsa_v4 value codes");
++    ck(cudaMalloc(&ks, scales * sizeof(uint16_t)), "qsa_v4 key scales");
++    ck(cudaMalloc(&vs, scales * sizeof(uint16_t)), "qsa_v4 value scales");
++    ck(cudaMalloc(&v4, scales * sizeof(block_q4_0)), "qsa_v4 packed values");
++    ck(cudaMalloc(&out, q.size() * sizeof(float)), "qsa_v4 output");
++    ck(cudaMalloc(&part, part_floats * sizeof(float)), "qsa_v4 split scratch");
++    store_q8(dk, kc, ks, width, 0, cells, nullptr);
++    store_q4(dv, v4, width, 0, cells, nullptr);
++    dequant_q4_to_q8(v4, vc, vs, width, cells, nullptr);
++    for (const int n : {7, rows}) for (const bool g8 : {false, true}) {
++        q4_qsa_attend_g8(g8);
++        const size_t count = (size_t) n * n_head * dim;
++        std::vector<float> expanded(count), packed(count);
++        for (const bool read_v4 : {false, true}) {
++            q4_qsa_attend(dq, nullptr, nullptr, {kc, ks}, read_v4 ? Kvq8{} : Kvq8{vc, vs},
++                         ds, sel_cap, dc, out, part, part_floats, dim, n_head, n_kv, n,
++                         1.f / std::sqrt((float) dim), 0, nullptr, read_v4 ? v4 : nullptr);
++            ck(cudaMemcpy((read_v4 ? packed : expanded).data(), out, count * sizeof(float), cudaMemcpyDeviceToHost),
++               "qsa_v4 readback");
++        }
++        for (size_t i = 0; i < count; ++i) {
++            if (!std::isfinite(packed[i]) || !std::isfinite(expanded[i]) ||
++                std::abs(packed[i] - expanded[i]) > 1e-6f) {
++                std::fprintf(stderr, "FAIL qsa_v4 n=%d g8=%d i=%zu: %g != %g\n",
++                             n, int(g8), i, packed[i], expanded[i]);
++                std::exit(1);
++            }
++        }
++    }
++    q4_qsa_attend_g8(true);
++    for (void* ptr : {static_cast<void*>(dq), (void*) dk, (void*) dv, (void*) ds, (void*) dc,
++                      (void*) kc, (void*) vc, (void*) ks, (void*) vs, (void*) v4, (void*) out, (void*) part})
++        ck(cudaFree(ptr), "qsa_v4 free");
++    std::printf("PASS qsa_v4 (packed vs expanded values, split and batched)\n");
++}
++
+ void test_gdn_sigmoid(std::mt19937& rng) {
+     // Verify gdn_step_sigmoid uses sigmoid(z) rather than silu(z) by comparing against gdn_step * 1/z!
+     const int dim = 128, n_head = 4, k_heads = 2, rows = 3;
+@@ -1712,6 +1779,7 @@ int main() {
+     test_ple_kernels(rng);
+     test_qsa_kernels(rng);
+     test_qsa_g8_bits(rng);
++    test_qsa_v4(rng);
+     test_gdn_sigmoid(rng);
+     test_gdn_decode_fused(rng, st);
+ #if !defined(STRATA_GPU_METAL)
