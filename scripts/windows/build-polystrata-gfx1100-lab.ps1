@@ -31,14 +31,17 @@ $env:ROCM_PATH = $rocm
 $env:PATH = (Join-Path $rocm 'bin') + [IO.Path]::PathSeparator + (Split-Path -Parent $clang) + [IO.Path]::PathSeparator + $env:PATH
 $unixRocm = $rocm.Replace('\','/')
 $unixBitcode = $bitcode.Replace('\','/')
+$unixClang = $clang.Replace('\','/')
+$unixClangxx = $clangxx.Replace('\','/')
+$unixKvmem = (Join-Path $root 'kvmem').Replace('\','/')
 $testSetting = if ($WorkerOnly) { 'OFF' } else { 'ON' }
 $cmake = @('-S',(Join-Path $source 'engine'),'-B',$build,'-G','Ninja',
     '-DCMAKE_BUILD_TYPE=Release','-DSTRATA_ENABLE_HIP=ON','-DSTRATA_ENABLE_CUDA=OFF',
     "-DSTRATA_BUILD_TESTS=$testSetting",'-DSTRATA_PORTABLE=ON','-DGGML_CCACHE=OFF',
     '-DSTRATA_BUILD_SPLIT=OFF','-DSTRATA_NATIVE_EXPERTS=ON',
-    '-DCMAKE_HIP_ARCHITECTURES=gfx1100',"-DSTRATA_KVMEM_SOURCE_DIR=$(Join-Path $root 'kvmem')",
-    "-DCMAKE_C_COMPILER=$clang","-DCMAKE_CXX_COMPILER=$clangxx","-DCMAKE_HIP_COMPILER=$clangxx",
-    "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$rocm","-DCMAKE_PREFIX_PATH=$rocm",
+    '-DCMAKE_HIP_ARCHITECTURES=gfx1100',"-DSTRATA_KVMEM_SOURCE_DIR:PATH=$unixKvmem",
+    "-DCMAKE_C_COMPILER:FILEPATH=$unixClang","-DCMAKE_CXX_COMPILER:FILEPATH=$unixClangxx","-DCMAKE_HIP_COMPILER:FILEPATH=$unixClangxx",
+    "-DCMAKE_HIP_COMPILER_ROCM_ROOT:PATH=$unixRocm","-DCMAKE_PREFIX_PATH:PATH=$unixRocm",
     ('-DCMAKE_HIP_FLAGS=--rocm-path="' + $unixRocm + '" --rocm-device-lib-path="' + $unixBitcode + '"'))
 & cmake @cmake
 if ($LASTEXITCODE -ne 0) { throw 'Windows HIP configuration failed' }
